@@ -443,15 +443,16 @@ def run_experiments(records: Sequence[Mapping[str,Any]], output_dir: str | Path,
 
 def optimize(model: Mapping[str,Any], configs: Sequence[Any], root: str | Path, output_dir: str | Path, *,
              budgets: Budgets = Budgets(), max_evaluations: int = 12, budget_seconds: float = 600., seed: int = 0,
-             accuracy_fn: Any = None) -> dict[str,Any]:
+             accuracy_fn: Any = None, validation_data: str | Path | None = None) -> dict[str,Any]:
     """Run the policy against real tools and account for every attempted stage.
 
-    The default accuracy callback uses packaged validation data. An imported
-    model can provide accuracy_fn(model, HardwareConfig)->validation fraction.
+    Use the same packaged or supplied rows for accuracy and RTL checks.
+    A custom scalar accuracy_fn does not expose rows for the testbench.
     A noninterruptible stage may overrun; no subsequent stage starts afterward.
     """
     from .compiler import compile_model
-    from .dataset import evaluate_accuracy
+    from .dataset import score_rows
+    from .validation import load_validation
     from .model import HardwareConfig, validate_model
     from .toolchain import run_build
     from .verification import verify_model
@@ -460,13 +461,17 @@ def optimize(model: Mapping[str,Any], configs: Sequence[Any], root: str | Path, 
     if max_evaluations < 1 or not math.isfinite(budget_seconds) or budget_seconds <= 0:
         raise ValueError("max_evaluations and budget_seconds must be positive")
     model = validate_model(model)
+    if accuracy_fn is not None and validation_data is not None:
+        raise ValueError("Choose validation_data or accuracy_fn, not both")
+    search_start = time.perf_counter()
+    data = load_validation(model, root, validation_data) if accuracy_fn is None else None
     out = Path(output_dir).resolve()
     out.mkdir(parents=True,exist_ok=True)
-    root = Path(root).resolve()
-    search_start = time.perf_counter()
     pool: list[dict[str,Any]] = []
     directories: dict[str,Path] = {}
     configuration: dict[str,HardwareConfig] = {}
+    # Lane count, buffering and scheduling do not change integer arithmetic.
+    scores = {}
     for c in configs:
         cfg = c if isinstance(c,HardwareConfig) else HardwareConfig.from_dict(c)
         ident = live_candidate_id(cfg)
@@ -474,7 +479,13 @@ def optimize(model: Mapping[str,Any], configs: Sequence[Any], root: str | Path, 
             continue
         directory = out/ident
         manifest = compile_model(model,cfg,directory)
-        accuracy = float(accuracy_fn(model,cfg)) if accuracy_fn else float(evaluate_accuracy(dict(model),cfg,root,split="validation")["accuracy"])
+        if data is None:
+            accuracy = float(accuracy_fn(model, cfg))
+        else:
+            precision = (cfg.bits, cfg.fractional_bits, cfg.accumulator_bits)
+            if precision not in scores:
+                scores[precision] = score_rows(model, cfg, data.inputs, data.labels)["accuracy"]
+            accuracy = scores[precision]
         if not 0 <= accuracy <= 1:
             raise ValueError("accuracy_fn must return a validation fraction in [0,1]")
         pool.append({"id":ident,"model_id":model["name"],"dimensions":manifest["dimensions"],"config":cfg.to_dict(),
@@ -506,6 +517,8 @@ def optimize(model: Mapping[str,Any], configs: Sequence[Any], root: str | Path, 
                   "verification_only_jobs":[r["id"] for r in observations.values() if r.get("verification_only")],
                   "budget_overrun_seconds":max(0.,elapsed-budget_seconds),"pareto_ids":pareto_front(completed,budgets),
                   "cost_scope":"compile_seconds = reported successful stage durations + actual wall time of failed tool attempts; attempted_tool_seconds includes all build-call overhead. Synthesis promotion is charged once."}
+        result["validation"] = ({"samples": len(data.labels), **data.identity} if data is not None else
+                                {"kind": "scalar callback", "scope": "No supplied RTL vectors"})
         temp = out/"live-search.json.tmp"
         temp.write_text(json.dumps(result,indent=2)+"\n")
         temp.replace(out/"live-search.json")
@@ -528,18 +541,15 @@ def optimize(model: Mapping[str,Any], configs: Sequence[Any], root: str | Path, 
             if ident not in verified:
                 started = time.perf_counter()
                 try:
-                    vectors = None
-                    if accuracy_fn is None:
-                        from .dataset import load_dataset
-                        from .reference import quantize_input
-                        values,_ = load_dataset(root,"validation")
-                        vectors = [quantize_input(row,configuration[ident]) for row in values]
+                    vectors = data.vectors(configuration[ident]) if data is not None else None
                     verification = verify_model(model,configuration[ident],directories[ident],vectors=vectors)
                     if verification.get("passed") is not True:
                         raise RuntimeError("Independent RTL verification did not pass")
                     verified[ident] = verification
                 finally:
                     total_verification += time.perf_counter()-started
+            if "supplied_vectors" in verified[ident]:
+                candidate = dict(candidate, supplied_vectors=verified[ident]["supplied_vectors"])
             remaining = budget_seconds-(time.perf_counter()-search_start)
             if remaining <= 0:
                 # Verification may consume the remaining time. Preserve its

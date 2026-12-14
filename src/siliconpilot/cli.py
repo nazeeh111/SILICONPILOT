@@ -84,6 +84,12 @@ def parser() -> argparse.ArgumentParser:
     formal=sub.add_parser('formal',help='Prove the tiny bounded arithmetic/protocol example')
     formal.add_argument('--out',type=Path,required=True)
     formal.add_argument('--pipeline',action='store_true',help='Prove the overlapped product-register schedule')
+    custom_help = "JSON of standardized inputs and integer labels for software scoring or RTL vectors"
+    validate = sub.add_parser("validate", help="Compare float and fixed-point predictions without FPGA tools")
+    validate.add_argument("model", type=Path)
+    validate.add_argument("--row", type=int, help="Zero-based validation index. Default is the first changed decision or row 0.")
+    validate.add_argument("--validation-data", type=Path, help=custom_help)
+    _hardware(validate)
     for name in ('compile','verify','build'):
         help_text={'compile':'Generate HDL, weights and a schedule manifest', 'verify':'Generate and simulate against the integer reference', 'build':'Verify, synthesize and route an ECP5 design'}
         s=sub.add_parser(name,help=help_text[name],description=help_text[name]+'. Output latency is core availability in clocks; serial transfers and stalls are separate.')
@@ -91,7 +97,9 @@ def parser() -> argparse.ArgumentParser:
         s.add_argument('--out',type=Path,required=True)
         _hardware(s)
         if name in ('verify','build'):
-            s.add_argument('--dataset',action='store_true',help='Include packaged validation rows in differential simulation')
+            rows = s.add_mutually_exclusive_group()
+            rows.add_argument('--dataset',action='store_true',help='Include packaged validation rows in differential simulation')
+            rows.add_argument('--validation-data', type=Path, help=custom_help)
         if name=='build':
             s.add_argument('--synthesis-only',action='store_true')
             s.add_argument('--clock-mhz',type=float,default=25.)
@@ -106,7 +114,7 @@ def parser() -> argparse.ArgumentParser:
             s.add_argument('model',type=Path)
             s.add_argument('--evaluations',type=int,default=12)
             s.add_argument('--seed',type=int,default=0)
-            s.add_argument('--validation-data',type=Path,help='Standardized {inputs:[[...]],labels:[...]} JSON for imported model')
+            s.add_argument('--validation-data',type=Path,help=custom_help)
         else:
             s.add_argument('--corpus',type=Path,required=True)
             s.add_argument('--seeds',type=int,default=5)
@@ -154,12 +162,16 @@ def main() -> None:
                 prepare_logic_only_build(directory,args.logic_only_out,route=True)
                 directory=args.logic_only_out
             result=run_netlist_verification(directory)
+        elif args.command == 'validate':
+            from .validation import diagnose, load_validation
+            model = load_model(args.model)
+            result = diagnose(model, _config(args), load_validation(model, args.root, args.validation_data), args.row)
         elif args.command in ('compile','verify','build'):
             dataset_inputs = ((args.root / 'data/banknote.csv',
                                args.root / 'models/dataset_manifest.json')
                               if getattr(args, 'dataset', False) else ())
             destinations = [args.out / name for name in _build_output_names(args.command)]
-            _protect_inputs(destinations, args.model, args.config, *dataset_inputs)
+            _protect_inputs(destinations, args.model, args.config, getattr(args, 'validation_data', None), *dataset_inputs)
             model=load_model(args.model)
             cfg=_config(args)
             if args.command=='compile':
@@ -167,11 +179,9 @@ def main() -> None:
             else:
                 from .verification import verify_model
                 vectors=None
-                if args.dataset:
-                    from .dataset import load_dataset
-                    from .reference import quantize_input
-                    values,_=load_dataset(args.root,'validation')
-                    vectors=[quantize_input(row,cfg) for row in values]
+                if args.dataset or args.validation_data:
+                    from .validation import load_validation
+                    vectors = load_validation(model, args.root, args.validation_data).vectors(cfg)
                 verification=verify_model(model,cfg,args.out,vectors=vectors)
                 result=verification
                 if args.command=='build':
@@ -201,30 +211,16 @@ def main() -> None:
                                        budget_seconds=args.budget_seconds,seeds=range(args.seeds),
                                        budgets=budgets,train_model_id=args.train_model_id)
             else:
-                callback=None
-                if args.validation_data:
-                    from .model import quantize
-                    from .reference import evaluate_integer,quantize_input
-                    dataset=json.loads(args.validation_data.read_text())
-                    inputs,labels=dataset['inputs'],dataset['labels']
-                    if not inputs or len(inputs)!=len(labels):
-                        raise ValueError('Validation inputs/labels must be nonempty and equal length')
-                    def callback(model: Any,cfg: HardwareConfig) -> float:
-                        q=quantize(model,cfg)
-                        correct=0
-                        for row,label in zip(inputs,labels):
-                            scores=evaluate_integer(q,quantize_input(row,cfg))
-                            correct+=max(range(len(scores)),key=scores.__getitem__)==label
-                        return correct/len(labels)
                 result=optimize(load_model(args.model),configs,args.root,args.out,budgets=budgets,
-                                max_evaluations=args.evaluations,budget_seconds=args.budget_seconds or 600.,
-                                seed=args.seed,accuracy_fn=callback)
+                                max_evaluations=args.evaluations,
+                                budget_seconds=600. if args.budget_seconds is None else args.budget_seconds,
+                                seed=args.seed,validation_data=args.validation_data)
         else:
             from .server import serve
             serve(args.root,args.port)
             return
         print(json.dumps(result,indent=2))
-    except (ValueError,RuntimeError,OSError,KeyError,TypeError) as exc:
+    except (ValueError,RuntimeError,OSError,KeyError,TypeError,OverflowError) as exc:
         print(f'siliconpilot: {exc}',file=sys.stderr)
         sys.exit(2)
 
