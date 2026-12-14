@@ -16,6 +16,7 @@ import subprocess
 import time
 from typing import Any
 from .process import run_command, timeout_log
+from .verification import invalidate_receipt
 
 # These cells have executable upstream models in techlibs/ecp5/cells_sim.v
 # and its included common_sim.vh and ccu2c_sim.vh. Never read cells_bb.v:
@@ -54,6 +55,51 @@ def _datadir(yosys: str) -> Path:
     return candidate
 
 
+def _checked_stimulus(directory: Path, verification: dict) -> tuple[dict[str, bytes], str]:
+    """Return the exact bytes checked, so the simulator receives that snapshot."""
+    schema = verification.get("schema_version")
+    if verification.get("passed") is not True:
+        raise ValueError("Requires passing independent streaming RTL verification")
+    if type(schema) is not int or schema not in (1, 2):
+        raise ValueError("Unsupported RTL verification schema")
+    n = verification.get("samples")
+    first = verification.get("boundary_and_random_samples")
+    count = verification.get("dataset_samples")
+    if (any(type(x) is not int or x < 0 for x in (n, first, count))
+            or not n or first + count != n):
+        raise ValueError("Inconsistent RTL sample counts")
+    results = verification.get("results")
+    for key in ("core", "streaming"):
+        result = results.get(key) if isinstance(results, dict) else None
+        if (not isinstance(result, dict) or result.get("passed") is not True
+                or type(result.get("samples")) is not int or result["samples"] != n):
+            raise ValueError(f"Requires a complete passing {key} RTL verification")
+    files = {name: (directory / name).read_bytes()
+             for name in ("inputs.hex", "expected.hex", "tb_streaming.v")}
+    supplied = verification.get("supplied_vectors")
+    scope = "Historical schema 1. Word counts only, no RTL vector hashes."
+    if "supplied_vectors" in verification or (schema == 2 and count):
+        if (not isinstance(supplied, dict) or not count
+                or type(supplied.get("first_vector_index")) is not int
+                or supplied["first_vector_index"] != first
+                or type(supplied.get("samples")) is not int or supplied["samples"] != count):
+            raise ValueError("Supplied vector receipt does not match the RTL counts")
+        scope = "Historical schema 1. Supplied ordered suffix hashes only."
+    for stem in ("inputs", "expected"):
+        lines = files[stem + ".hex"].splitlines(keepends=True)
+        if len(lines) != n or any(not re.fullmatch(rb"[0-9a-fA-F]+\n", line) for line in lines):
+            raise ValueError(f"Expected {n} hex words in {stem}.hex")
+        if supplied and hashlib.sha256(b"".join(lines[first:])).hexdigest() != supplied.get(stem + "_sha256"):
+            raise ValueError(f"Supplied {stem}.hex suffix differs from RTL verification")
+    if schema == 2 or "stimulus_sha256" in verification:
+        hashes = verification.get("stimulus_sha256")
+        for name, data in files.items():
+            if not isinstance(hashes, dict) or hashes.get(name) != hashlib.sha256(data).hexdigest():
+                raise ValueError(f"Saved {name} differs from RTL verification")
+        scope = "Full input, expected output and streaming testbench hashes."
+    return files, scope
+
+
 def run_netlist_verification(directory: str | Path, *, yosys_datadir: str | Path | None = None) -> dict[str, Any]:
     """Verify saved synthesis against the saved independent integer test vectors.
 
@@ -67,12 +113,12 @@ def run_netlist_verification(directory: str | Path, *, yosys_datadir: str | Path
     for name in required:
         if not (directory / name).is_file():
             raise ValueError(f"Missing {name}; build and independently verify into the same directory first")
+    invalidate_receipt(directory / "netlist-verification.json")
     build = json.loads((directory / "build.json").read_text())
     verification = json.loads((directory / "verification.json").read_text())
     manifest = json.loads((directory / "manifest.json").read_text())
     rtl_hash = _hash(directory / "design.v")
-    if not verification.get("passed") or not verification.get("results", {}).get("streaming", {}).get("passed"):
-        raise ValueError("Requires passing independent streaming RTL verification")
+    stimulus, binding = _checked_stimulus(directory, verification)
     if any(report.get("rtl_sha256") != rtl_hash for report in (build, verification, manifest)):
         raise ValueError("Build, verification and manifest must refer to the exact saved RTL")
     for name in ("synthesized.json", "synthesized.v"):
@@ -88,8 +134,10 @@ def run_netlist_verification(directory: str | Path, *, yosys_datadir: str | Path
     unsupported = sorted(cell_types - BEHAVIORAL_PRIMITIVES)
     report: dict[str, Any] = {
         "schema_version": 1, "passed": False, "rtl_sha256": rtl_hash,
-        "expected_sha256": _hash(directory / "expected.hex"), "inputs_sha256": _hash(directory / "inputs.hex"),
-        "testbench_sha256": _hash(directory / "tb_streaming.v"),
+        "rtl_stimulus_binding": binding,
+        "expected_sha256": hashlib.sha256(stimulus["expected.hex"]).hexdigest(),
+        "inputs_sha256": hashlib.sha256(stimulus["inputs.hex"]).hexdigest(),
+        "testbench_sha256": hashlib.sha256(stimulus["tb_streaming.v"]).hexdigest(),
         "mapped_netlist_sha256": _hash(directory / "synthesized.v"),
         "samples": verification["samples"], "mapped_simulation_available": not unsupported,
         "unsupported_mapped_primitives": unsupported,
@@ -99,8 +147,8 @@ def run_netlist_verification(directory: str | Path, *, yosys_datadir: str | Path
     # A separate working directory preserves previous RTL logs and waveforms.
     sim = directory / "netlist-check"
     sim.mkdir(exist_ok=True)
-    for name in ("tb_streaming.v", "inputs.hex", "expected.hex"):
-        shutil.copyfile(directory / name, sim / name)
+    for name, data in stimulus.items():
+        (sim / name).write_bytes(data)
     # RTL waveforms are retained by verify_model. Dumping every mapped gate can
     # otherwise dominate disk/runtime without improving this bit comparison.
     tb = (sim / "tb_streaming.v").read_text()
@@ -171,6 +219,7 @@ def prepare_logic_only_build(source_directory: str | Path, output_directory: str
     for name in required:
         if not (source_directory / name).is_file():
             raise ValueError(f"Missing source evidence {name}")
+    _checked_stimulus(source_directory, json.loads((source_directory / "verification.json").read_text()))
     directory.mkdir(parents=True, exist_ok=False)
     for name in (*required, "weights.json"):
         if (source_directory / name).exists():

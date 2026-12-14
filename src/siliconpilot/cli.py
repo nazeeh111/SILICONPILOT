@@ -36,7 +36,7 @@ def _build_output_names(command: str) -> set[str]:
     if command in ('verify', 'build'):
         names.update({'inputs.hex', 'expected.hex', 'tb_core.v', 'tb_streaming.v',
                       'sim_core', 'sim_streaming', 'core.log', 'streaming.log',
-                      'waveform.vcd', 'streaming.vcd', 'verification.json',
+                      'waveform.vcd', 'streaming.vcd', 'verification.json', 'netlist-verification.json',
                       'tb_schedule.v', 'sim_schedule', 'schedule.log'})
     if command == 'build':
         names.update({'synth.ys', 'synthesized.json', 'synthesized.v', 'synthesis.log',

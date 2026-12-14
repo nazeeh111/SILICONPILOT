@@ -7,6 +7,7 @@ import random
 import re
 import shutil
 import subprocess
+import tempfile
 from .process import run_command, timeout_log
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -50,6 +51,18 @@ def vector_receipt(vectors, scores, bits, first):
         "expected_sha256": hashlib.sha256(_hex_lines(scores, bits)).hexdigest(),
         "scope": "Supplied rows only, ordered ASCII hex lines with LF, excluding generated vectors.",
     }
+
+
+# Active cycles, excluding reset setup. A full 4-bit validation run needs ~12k.
+TRACE_CYCLES = 16_384
+
+
+def invalidate_receipt(path: Path) -> None:
+    """Retire a stale success before replacing its inputs or starting a recheck."""
+    if path.exists():
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as pending:
+            pending.write(b'{"passed": false, "status": "incomplete"}\n')
+        Path(pending.name).replace(path)
 
 
 def _testbench(ni: int, no: int, bits: int, count: int, latency: int, streaming: bool) -> str:
@@ -109,7 +122,7 @@ module tb;
     if (active && !rst) begin
       cycles=cycles+1;
       input_was_stalled=in_valid && !in_ready;
-      if (cycles > 2500) $dumpoff;
+      if (cycles == {TRACE_CYCLES + 1}) $dumpoff;
       if (was_stalled && (!out_valid || out_data !== held_data)) begin $display("STABILITY_FAILURE"); $fatal(1); end
       if (out_valid && first_valid < 0) first_valid=cycles;
       was_stalled=out_valid && !out_ready;
@@ -215,6 +228,28 @@ def _simulate(directory: Path, name: str, testbench: str, iverilog: str, vvp: st
 
 def verify_model(model: Mapping[str, Any], config: HardwareConfig, output_dir: str | Path, vectors: Sequence[Sequence[int]] | None = None, *, random_count: int = 64, include_streaming: bool = True) -> dict[str, Any]:
     directory = Path(output_dir).resolve()
+    # Rechecks run beside an existing result. Failed tools leave the old
+    # verification, netlist evidence, logs and words together and untouched.
+    if (directory / "verification.json").is_file():
+        with tempfile.TemporaryDirectory(prefix=".verify-", dir=directory) as stage:
+            pending = Path(stage)
+            try:
+                result = _verify(model, config, pending, vectors, random_count, include_streaming)
+            except RuntimeError as exc:
+                raise RuntimeError(f"{exc}. Previous verification files preserved. "
+                                   "Retry in a fresh directory to retain failure logs.") from exc
+            invalidate_receipt(directory / "netlist-verification.json")
+            invalidate_receipt(directory / "verification.json")
+            for artifact in pending.iterdir():
+                if artifact.name != "verification.json":
+                    artifact.replace(directory / artifact.name)
+            (pending / "verification.json").replace(directory / "verification.json")
+            return result
+    invalidate_receipt(directory / "netlist-verification.json")
+    return _verify(model, config, directory, vectors, random_count, include_streaming)
+
+
+def _verify(model, config, directory, vectors, random_count, include_streaming):
     manifest=compile_model(model,config,directory)
     iverilog, vvp = shutil.which('iverilog'),shutil.which('vvp')
     if not iverilog or not vvp:
@@ -233,17 +268,26 @@ def verify_model(model: Mapping[str, Any], config: HardwareConfig, output_dir: s
                 raise ValueError("Expected integer testbench inputs") from exc
     expected=[evaluate_integer(q,row) for row in samples]
     ni,no=q['input_size'],len(q['layers'][-1]['bias'])
-    (directory / 'inputs.hex').write_bytes(_hex_lines(samples, config.bits))
-    (directory / 'expected.hex').write_bytes(_hex_lines(expected, config.bits))
+    evidence = {"inputs.hex": _hex_lines(samples, config.bits),
+                "expected.hex": _hex_lines(expected, config.bits)}
+    for name, contents in evidence.items():
+        (directory / name).write_bytes(contents)
     results={}
     for streaming in ([False,True] if include_streaming else [False]):
         name='streaming' if streaming else 'core'
         tb=_testbench(ni,no,config.bits,len(samples),manifest['latency_cycles'],streaming)
+        if streaming:
+            evidence['tb_streaming.v'] = tb.encode('ascii')
         log=_simulate(directory,name,tb,iverilog,vvp)
         match=re.search(r'PASS samples=(\d+) cycles=(\d+) stalls=(\d+) first_latency=(-?\d+) reset_checks=(\d+)',log)
         if not match or int(match[1]) != len(samples):
             raise RuntimeError(f'{name} simulation did not produce complete PASS evidence for {len(samples)} samples')
         results[name]={'passed':True,'samples':int(match[1]),'simulation_cycles':int(match[2]),'backpressure_cycles':int(match[3]),'first_latency_cycles':int(match[4]),'reset_assertion_checks':int(match[5]),'waveform':f'{"streaming" if streaming else "waveform"}.vcd','log':f'{name}.log'}
+        trace = directory / results[name]["waveform"]
+        if not trace.is_file() or not trace.stat().st_size:
+            raise RuntimeError(f"{name} simulation did not produce a waveform")
+        cycles = int(match[2])
+        results[name].update(trace_cycles=min(cycles, TRACE_CYCLES), trace_complete=cycles <= TRACE_CYCLES)
         if not streaming and int(match[4]) != manifest['latency_cycles']:
             raise RuntimeError(f'cycle model mismatch: expected {manifest["latency_cycles"]}, measured {match[4]}')
     transactions = min(len(samples), 2*len(q['layers'])+8)
@@ -256,7 +300,11 @@ def verify_model(model: Mapping[str, Any], config: HardwareConfig, output_dir: s
     results['schedule'] = {'passed':True,'samples':int(match[1]),'latency_cycles':int(match[2]),
                            'initiation_interval_cycles':int(match[3]),'log':'schedule.log',
                            'scope':'continuous core input, always-ready output; every consecutive output interval and post-drain silence checked'}
-    report={'schema_version':1,'passed':True,'samples':len(samples),'boundary_and_random_samples':len(samples)-(len(vectors) if vectors is not None else 0),'dataset_samples':len(vectors) if vectors is not None else 0,'latency_cycles':results['core']['first_latency_cycles'],'tests':['integer bit equality','boundary values','seeded random values','output stability under backpressure','reset with in-flight input and stalled completed output','packed core handshake']+(['streaming shell handshake and score ordering'] if include_streaming else []),'simulator':subprocess.run([iverilog,'-V'],capture_output=True,text=True).stdout.splitlines()[0],'results':results,'rtl_sha256':manifest['rtl_sha256']}
+    if any((directory / name).read_bytes() != contents for name, contents in evidence.items()):
+        raise RuntimeError("Testbench inputs changed during RTL verification")
+    report={'schema_version':2,'passed':True,'samples':len(samples),'boundary_and_random_samples':len(samples)-(len(vectors) if vectors is not None else 0),'dataset_samples':len(vectors) if vectors is not None else 0,'latency_cycles':results['core']['first_latency_cycles'],'tests':['integer bit equality','boundary values','seeded random values','output stability under backpressure','reset with in-flight input and stalled completed output','packed core handshake']+(['streaming shell handshake and score ordering'] if include_streaming else []),'simulator':subprocess.run([iverilog,'-V'],capture_output=True,text=True).stdout.splitlines()[0],'results':results,'rtl_sha256':manifest['rtl_sha256']}
+    report["stimulus_sha256"] = {name: hashlib.sha256(contents).hexdigest()
+                                  for name, contents in evidence.items()}
     if len(samples) > first:
         report["supplied_vectors"] = vector_receipt(samples[first:], expected[first:], config.bits, first)
     report['schedule_revision'] = manifest['schedule_revision']

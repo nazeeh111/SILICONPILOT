@@ -81,6 +81,23 @@ including its final LF. Use `first_vector_index` to skip generated stress
 vectors. The software diagnostic describes expected words. Only an
 actual simulation can establish that the RTL produced them.
 
+### Find the error on both waveforms
+
+Open `work/four-bit/waveform.vcd` for the packed core or
+`work/four-bit/streaming.vcd` for the serial shell. In the testbench
+scope, use rising clock edges with `active=1` and `rst=0`. Count a
+transfer only when its valid and ready signals are both high. Track
+input and output transfers separately. At zero-based vector 94 the core
+accepts `0f1f` and returns `1e`. The shell accepts four nibbles in
+order, `f 1 f 0`, and returns `e 1`. Held data across a stall counts once.
+
+The example run captured all 353 inputs and outputs on both interfaces
+in 12,020 core and 12,030 shell testbench cycles. Each VCD records
+at most 16,384 active cycles plus reset setup. Check `trace_cycles`
+and `trace_complete` under each interface in `verification.json`.
+A longer simulation still checks every listed sample. Its waveform may
+end early. Historical VCDs can stop after 2,500 cycles.
+
 ## Row overlap and sensitivity
 
 The source has 1,372 rows but 1,348 distinct four-feature tuples.

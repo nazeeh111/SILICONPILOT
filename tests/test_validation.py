@@ -126,6 +126,41 @@ def test_incomplete_simulator_pass_is_refused(tmp_path, monkeypatch):
     assert not (tmp_path / "verification.json").exists()
 
 
+def accepted_transfers(path):
+    """Read Icarus top-level VCD handshakes from values before each rising edge."""
+    names, state, changes = {}, {}, {}
+    transfers = {"in": [], "out": []}
+    top = False
+
+    def advance():
+        if (changes.get("clk") == 1 and state.get("clk") == 0
+                and state.get("active") == 1 and state.get("rst") == 0):
+            for port, words in transfers.items():
+                if state[port + "_valid"] and state[port + "_ready"]:
+                    words.append(state[port + "_data"])
+        state.update(changes)
+        changes.clear()
+
+    with path.open() as stream:
+        for raw in stream:
+            line = raw.strip()
+            if line.startswith("$scope"):
+                top = line.split()[2] == "tb"
+            elif top and line.startswith("$var"):
+                fields = line.split()
+                names[fields[3]] = fields[4]
+            elif line.startswith("#"):
+                advance()
+            elif line.startswith("b"):
+                bits, token = line[1:].split()
+                if token in names:
+                    changes[names[token]] = None if set(bits) - set("01") else int(bits, 2)
+            elif line[:1] in ("0", "1", "x", "z") and line[1:] in names:
+                changes[names[line[1:]]] = int(line[0]) if line[0] in "01" else None
+    advance()
+    return transfers
+
+
 @pytest.mark.skipif(not (shutil.which("iverilog") and shutil.which("vvp")), reason="Icarus required")
 def test_validation_receipt_matches_actual_core_and_streaming_vectors(tmp_path):
     model = load_model(MODEL)
@@ -140,6 +175,28 @@ def test_validation_receipt_matches_actual_core_and_streaming_vectors(tmp_path):
         lines = (tmp_path / f"{name}.hex").read_bytes().splitlines(keepends=True)
         assert lines[94] == (forecast["row"][field] + "\n").encode()
         assert hashlib.sha256(b"".join(lines[78:])).hexdigest() == forecast["supplied_vectors"][name + "_sha256"]
+
+    for interface in ("core", "streaming"):
+        detail = verified["results"][interface]
+        assert detail["trace_complete"] and detail["trace_cycles"] == detail["simulation_cycles"]
+        transfers = accepted_transfers(tmp_path / detail["waveform"])
+        for port, count, filename, example in (("in", 4, "inputs.hex", 0x0F1F), ("out", 2, "expected.hex", 0x1E)):
+            words = [int(word, 16) for word in (tmp_path / filename).read_text().splitlines()]
+            assert words[94] == example
+            if interface == "streaming":
+                words = [(word >> (4 * i)) & 15 for word in words for i in range(count)]
+            assert transfers[port] == words
+
+
+@pytest.mark.skipif(not (shutil.which("iverilog") and shutil.which("vvp")), reason="Icarus required")
+def test_short_waveform_is_identified_separately_from_checked_count(tmp_path, monkeypatch):
+    monkeypatch.setattr(verification, "TRACE_CYCLES", 15)
+    verified = verification.verify_model(TINY, HardwareConfig(), tmp_path)
+    for key in ("core", "streaming"):
+        detail = verified["results"][key]
+        assert detail["samples"] == 72
+        assert not detail["trace_complete"] and detail["trace_cycles"] == 15
+        assert len(accepted_transfers(tmp_path / detail["waveform"])["in"]) < 72
 
 
 def test_validation_snapshot_survives_path_replacement_and_scores_each_precision_once(tmp_path, monkeypatch):
