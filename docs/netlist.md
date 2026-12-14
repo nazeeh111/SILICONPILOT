@@ -10,6 +10,25 @@ python -m siliconpilot.netlist path/to/build
 
 The verifier checks that build, manifest and passing RTL verification all identify the exact saved `design.v` SHA-256. It also verifies the saved synthesized JSON and Verilog against build hashes. Netlist simulation runs separately under `netlist-check/`, preserving the RTL logs/waveforms. The report is `netlist-verification.json` and records input, expected-output, testbench, netlist and behavioral-library hashes, commands, tools and sample counts. Any wrong output bit, unexpected transaction, unstable stalled output, timeout or missing completion fails the check.
 
+## What a rerun certifies
+
+A fresh schema-2 RTL receipt covers the complete `inputs.hex`,
+`expected.hex` and `tb_streaming.v` files. Supplied data also has
+separate ordered suffix digests. The netlist check compares counts and
+digests before simulation and runs on the checked bytes. A changed file
+requires a fresh RTL verification. In `netlist-verification.json`,
+`rtl_stimulus_binding` states which checks applied. Earlier schema-1
+archives can certify only their recorded suffixes or, without digests,
+the word counts. Use only your own trusted builds and testbenches.
+
+When `verify` reruns in a directory with an existing RTL receipt,
+simulation happens in a temporary directory inside that build.
+A simulator failure preserves the previous set. A successful rerun
+retires the previous netlist pass before replacing files, then publishes
+the new RTL receipt last. Rerun the netlist check after verification.
+An interrupted file replacement can leave an incomplete result. Keep
+one writer per build and use a fresh directory to retain both runs.
+
 ## Trusted primitive boundary
 
 The pinned Yosys ECP5 library provides executable upstream models for LUT4, PFUMX, L6MUX21, CCU2C and TRELLIS_FF. Exact mapped simulation is enabled only when every mapped primitive belongs to this supported set. No blackbox file is accepted as a behavioral model.

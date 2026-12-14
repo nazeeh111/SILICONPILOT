@@ -118,8 +118,12 @@ routing; if it is exhausted, the synthesis result survives and routing is
 explicitly skipped. Verification-only jobs are saved when verification consumes
 the deadline. It stops launching work at its wall-clock limit; a noninterruptible
 invocation can overrun, and the exact overrun is reported. `max_evaluations` bounds
-all fidelity queries, including cheap synthesis screens. An `accuracy_fn`
-callback supports user-provided validation data for another supported model.
+all fidelity queries, including cheap synthesis screens. The optional `validation_data` argument accepts the
+[same file as the CLI](dataset.md#use-your-own-rows). A single snapshot
+supplies software accuracy and the RTL testbench. Quantization-equivalent
+schedules share a software score. Each selected design is still simulated
+separately. A Python `accuracy_fn` callback supplies only a scalar and
+cannot add rows to the testbench. Use one of the two arguments per search.
 
 The publication comparison was specified before the final corpus finished: 10
 seeds, validation accuracy at least 98%, at most 2000 mapped LUT4s, at most 2

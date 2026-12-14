@@ -43,6 +43,27 @@ The CLI refuses when an input aliases a file it would generate, including throug
 symbolic or hard links. Keep inputs and outputs stable while a command runs;
 the check does not guard against concurrent path changes.
 
+## What can the circuit distinguish?
+
+Run a read-only check from the checkout before spending time on FPGA tools.
+
+```sh
+PYTHONPATH=src python3 -S -m siliconpilot.cli validate models/banknote_4x8x2.json \
+  --bits 4 --fractional-bits 1
+```
+
+This precision maps 275 validation rows to **82 different input words**.
+Two words have conflicting labels. Even the best deterministic decision for
+each word could classify at most **271 of 275** rows correctly. The generated
+model's integer reference gets **257**. More multiplier lanes cannot recover
+information already lost at the input.
+
+[Follow one changed prediction to the RTL testbench](docs/dataset.md#follow-a-prediction-to-the-testbench)
+or [check your own standardized rows](docs/dataset.md#use-your-own-rows).
+The fixed row split contains repeated feature vectors. The report also
+shows a 269-row comparison that excludes repeats seen in training and
+retains one occurrence of each remaining validation feature tuple.
+
 ## What works
 
 - **A small, explicit compiler.** Fixed-shape dense layers and ReLU, signed 3–16-bit arithmetic, configurable fractional/accumulator widths, multiplier lanes, overlapped product-register pipelines and buffering. Unsupported operations and malformed models fail clearly.

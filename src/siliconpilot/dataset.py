@@ -8,6 +8,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
+from statistics import fmean, pstdev
 from pathlib import Path
 from typing import Any
 
@@ -17,26 +19,59 @@ DATASET_CITATION = (
     "UCI Machine Learning Repository. https://doi.org/10.24432/C55P57."
 )
 SEED = 20261025
+FEATURES = ["variance", "skewness", "curtosis", "entropy"]
+# Stable identities of the published workload, independent of filenames.
+CSV_SHA256 = "d0539aaed2139ba7a587b3e34fb345ce503ff7d5d33dbf9912d8e195ce425cb9"
+SPLIT_SHA256 = "31a6b830de66f60e6d6a060894e06a1b4d71f4a2341e29640fe70a82311d57d5"
 
 
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def load_dataset(root: str | Path, split: str = "test") -> tuple[list[list[float]], list[int]]:
-    """Load standardized float features and labels using saved row-index splits.
+def _source_rows(root: Path) -> list[list[float]]:
+    # Hash and parse the same bytes, including for a fresh training run.
+    raw = (root / "data/banknote.csv").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != CSV_SHA256:
+        raise ValueError("Restore the packaged UCI banknote.csv or supply separate validation data")
+    return [[float(x) for x in line.split(",")] for line in raw.decode().splitlines() if line]
 
-    Valid splits are train, validation, test and all. The transform is estimated
-    on training rows only and stored in models/dataset_manifest.json.
-    """
+
+def benchmark(root: str | Path, model=None) -> tuple[list[list[float]], dict[str, Any]]:
+    """Recheck the saved protocol before assigning any row a split name."""
     root = Path(root)
+    rows = _source_rows(root)
     manifest = json.loads((root / "models/dataset_manifest.json").read_text())
-    raw = root / "data/banknote.csv"
-    if sha256(raw) != manifest["csv_sha256"]:
-        raise ValueError("Dataset bytes differ from the training manifest")
-    rows = [[float(x) for x in line.split(",")] for line in raw.read_text().splitlines() if line]
+    splits = manifest["split_indices"]
+    packed = json.dumps(splits, sort_keys=True, separators=(",", ":")).encode()
+    if (manifest["csv_sha256"] != CSV_SHA256 or manifest["rows"] != len(rows)
+            or manifest["features"] != FEATURES
+            or manifest["seed"] != SEED or hashlib.sha256(packed).hexdigest() != SPLIT_SHA256
+            or manifest["split_sizes"] != {k: len(v) for k, v in splits.items()}):
+        raise ValueError("Packaged split identity changed. Restore the benchmark or supply separate validation data.")
+    # Recompute train-only scaling independently, allowing binary64 summation order.
+    transform = manifest["preprocessing"]
+    for name in ("mean", "scale"):
+        values = transform[name]
+        if not isinstance(values, list) or len(values) != 4 or any(type(v) not in (int, float) for v in values):
+            raise ValueError("Expected four numeric training means and scales")
+    columns = zip(*(rows[i][:4] for i in splits["train"]), strict=True)
+    for column, mean, scale in zip(columns, transform["mean"], transform["scale"], strict=True):
+        if (not math.isclose(fmean(column), mean, rel_tol=1e-12)
+                or not math.isclose(2 * pstdev(column), scale, rel_tol=1e-12)):
+            raise ValueError("Saved preprocessing differs from the training rows")
+    if model is not None:
+        metadata = model.get("metadata", {})
+        if (not isinstance(metadata, dict)
+                or metadata.get("dataset_sha256", CSV_SHA256) != CSV_SHA256
+                or metadata.get("preprocessing", transform) != transform):
+            raise ValueError("Model and packaged data disagree on source or preprocessing. Supply --validation-data.")
+    return rows, manifest
+
+
+def standardized(rows, manifest, split):
     if split == "all":
-        indices = list(range(len(rows)))
+        indices = range(len(rows))
     elif split in ("train", "validation", "test"):
         indices = manifest["split_indices"][split]
     else:
@@ -44,6 +79,11 @@ def load_dataset(root: str | Path, split: str = "test") -> tuple[list[list[float
     mean, scale = manifest["preprocessing"]["mean"], manifest["preprocessing"]["scale"]
     x = [[(rows[i][j] - mean[j]) / scale[j] for j in range(4)] for i in indices]
     return x, [int(rows[i][-1]) for i in indices]
+
+
+def load_dataset(root: str | Path, split: str = "test") -> tuple[list[list[float]], list[int]]:
+    """Load standardized rows from the fixed train, validation, test or all split."""
+    return standardized(*benchmark(root), split)
 
 
 def train_models(root: str | Path, widths: tuple[int, ...] = (4, 8, 12)) -> dict[str, Any]:
@@ -60,8 +100,7 @@ def train_models(root: str | Path, widths: tuple[int, ...] = (4, 8, 12)) -> dict
     from sklearn.neural_network import MLPClassifier
 
     root = Path(root)
-    raw = root / "data/banknote.csv"
-    data = np.loadtxt(raw, delimiter=",")
+    data = np.asarray(_source_rows(root))
     if data.shape != (1372, 5) or not np.isfinite(data).all():
         raise ValueError("Expected the complete finite 1372-row, four-feature UCI dataset")
     x, y = data[:, :4], data[:, 4].astype(int)
@@ -69,6 +108,9 @@ def train_models(root: str | Path, widths: tuple[int, ...] = (4, 8, 12)) -> dict
         raise ValueError("Expected binary class labels")
     trainval, test = train_test_split(np.arange(len(y)), test_size=0.2, random_state=SEED, stratify=y)
     train, validation = train_test_split(trainval, test_size=0.25, random_state=SEED, stratify=y[trainval])
+    splits = {"train": sorted(train.tolist()), "validation": sorted(validation.tolist()), "test": sorted(test.tolist())}
+    if hashlib.sha256(json.dumps(splits, sort_keys=True, separators=(",", ":")).encode()).hexdigest() != SPLIT_SHA256:
+        raise ValueError("Training split differs from the benchmark. Check the pinned numerical environment.")
     # Divide standardized features by 2 so ordinary samples fit Q3.F formats.
     mean = x[train].mean(axis=0)
     scale = x[train].std(axis=0) * 2.0
@@ -78,10 +120,10 @@ def train_models(root: str | Path, widths: tuple[int, ...] = (4, 8, 12)) -> dict
     manifest: dict[str, Any] = {
         "dataset": "UCI Banknote Authentication", "doi": "10.24432/C55P57", "source_url": SOURCE_URL,
         "citation": DATASET_CITATION, "license": "CC-BY-4.0", "rows": len(y),
-        "features": ["variance", "skewness", "curtosis", "entropy"],
+        "features": FEATURES,
         "sensor_origin": "Wavelet features extracted from industrial-camera banknote images",
-        "csv_sha256": sha256(raw), "seed": SEED, "preprocessing": preprocessing,
-        "split_indices": {"train": sorted(train.tolist()), "validation": sorted(validation.tolist()), "test": sorted(test.tolist())},
+        "csv_sha256": CSV_SHA256, "seed": SEED, "preprocessing": preprocessing,
+        "split_indices": splits,
         "split_sizes": {"train": len(train), "validation": len(validation), "test": len(test)},
         "versions": {"numpy": np.__version__, "scikit_learn": sklearn.__version__},
         "evaluation_caveat": "Stratified row split; source provides no specimen/group IDs. This is not a new-camera or unseen-specimen generalization claim.",
@@ -107,7 +149,7 @@ def train_models(root: str | Path, widths: tuple[int, ...] = (4, 8, 12)) -> dict
         model = {"name": f"banknote_4x{width}x2", "input_size": 4,
                  "layers": [{"op": "dense", "weights": w1.T.tolist(), "bias": b1.tolist()},
                             {"op": "relu"}, {"op": "dense", "weights": w2.T.tolist(), "bias": b2.tolist()}],
-                 "metadata": {"dataset": "UCI Banknote Authentication", "dataset_sha256": sha256(raw),
+                 "metadata": {"dataset": "UCI Banknote Authentication", "dataset_sha256": CSV_SHA256,
                               "seed": SEED + width, "preprocessing": preprocessing,
                               "training_rows": len(train), "validation_rows": len(validation), "test_rows": len(test)}}
         file = root / "models" / f"banknote_4x{width}x2.json"
@@ -126,20 +168,23 @@ def train_models(root: str | Path, widths: tuple[int, ...] = (4, 8, 12)) -> dict
 
 def evaluate_accuracy(model: dict[str, Any], config: Any, root: str | Path, split: str = "validation") -> dict[str, Any]:
     """Measure bit-exact integer task accuracy; use validation during search."""
+    features, labels = standardized(*benchmark(root, model), split)
+    return score_rows(model, config, features, labels, split)
+
+
+def score_rows(model, config, features, labels, split="validation"):
     from .model import quantize
     from .reference import evaluate_integer, quantize_input
-    features, labels = load_dataset(root, split)
     quantized = quantize(model, config)
-    correct = 0
-    ties = 0
-    for row, label in zip(features, labels):
+    correct = ties = 0
+    for row, label in zip(features, labels, strict=True):
         scores = evaluate_integer(quantized, quantize_input(row, config))
-        # Python's max resolves score ties toward the first class, consistently.
-        predicted = max(range(len(scores)), key=lambda i: scores[i])
+        predicted = scores.index(max(scores))
         correct += predicted == label
-        ties += len(set(scores)) != len(scores)
+        ties += scores.count(scores[predicted]) > 1
     return {"split": split, "samples": len(labels), "correct": correct,
             "accuracy": correct / len(labels), "tied_scores": ties}
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
