@@ -77,7 +77,9 @@ def trace(p, frac, lanes, staged, depth, directory):
     else:
         raise RuntimeError("oracle timeout")
     (directory/"trace.txt").write_text("".join(rows))
-    return dict(cycles=len(rows), accepted=accepted, outputs=transfers,
+    bound = 128 * sum(abs(x-y) for x,y in zip(ideal,finite))
+    return dict(bound_q8=bound, numerical_ok=bound <= p["max_error_q8"],
+                cycles=len(rows), accepted=accepted, outputs=transfers,
                 stalled=stalls, max_queue_cycles=max_wait, peak_error_q8=peak)
 
 
@@ -110,5 +112,8 @@ if __name__ == "__main__":
         args.directory.mkdir(parents=True)
         args.config[1:] = [len(program["taps"]),0,1]
         baseline(program,args.config[0],args.directory)
-    print(trace(program,*args.config,args.directory))
+    metrics = trace(program,*args.config,args.directory)
+    print(metrics, flush=True)
     simulate(args.directory)
+    if not metrics["numerical_ok"]:
+        raise SystemExit("max_error_q8 exceeded despite RTL agreement")

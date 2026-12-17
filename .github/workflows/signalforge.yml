@@ -15,10 +15,37 @@ jobs:
       - uses: ocaml/setup-ocaml@ff66428f72b64472e749b22e0ad4dded4b2ddca6
         with:
           ocaml-compiler: '5.2.1'
-      - run: sudo apt-get update && sudo apt-get install -y iverilog
+      - name: Install pinned open FPGA tools
+        shell: bash
+        run: |
+          curl -fL --retry 3 https://github.com/YosysHQ/oss-cad-suite-build/releases/download/2026-10-25/oss-cad-suite-linux-x64-20261025.tgz -o "$RUNNER_TEMP/cad.tgz"
+          echo '4de9b4fe89a368f765aa7fc25b9f71ec9b337a54d76166eafd9e810da90f781e  '"$RUNNER_TEMP/cad.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cad.tgz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/oss-cad-suite/bin" >> "$GITHUB_PATH"
       - run: opam install ./signalforge --deps-only -y
       - working-directory: signalforge
         run: |
           opam exec -- dune build
           opam exec -- dune exec signalforge -- examples/smooth.json smoke 4 2 1 2
           python3 check.py examples/smooth.json smoke 4 2 1 2
+      - name: Rebuild candidates and collect device estimates
+        working-directory: signalforge
+        run: |
+          for case in smooth thin match; do
+            python3 measure.py examples/$case.json work/$case
+            cat work/$case/results.json
+          done
+      - name: Boundary and negative tests
+        working-directory: signalforge
+        run: python3 test.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: signalforge-evidence
+          path: |
+            signalforge/work/*/results.json
+            signalforge/work/*/*-default/
+            signalforge/work/*/*-hand/
+            signalforge/work/*/*-logic/
+            !**/net.json
+            !**/*.vvp

@@ -81,7 +81,7 @@ let circuit p c =
   if failures p c <> [] then invalid_arg "unsatisfied arithmetic or schedule";
   let open Hardcaml.Signal in
   let clk = input "clk" 1 and rst = input "rst" 1 in
-  let spec = Reg_spec.create ~clock:clk ~clear:rst () in
+  let spec = Hardcaml.Reg_spec.create ~clock:clk ~clear:rst () in
   let sample = input "in_data" 8 and valid = input "in_valid" 1 in
   let sink = input "out_ready" 1 in
   let n = List.length p.taps and steps = groups p c in
