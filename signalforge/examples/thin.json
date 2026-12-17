@@ -1,0 +1,19 @@
+{
+  "op": "fir",
+  "taps": [
+    -9,
+    24,
+    55,
+    116,
+    55,
+    24,
+    -9
+  ],
+  "decimate": 3,
+  "max_error_q8": 4096,
+  "clock_mhz": 50,
+  "min_msps": 6,
+  "max_latency": 10,
+  "max_comb": 3000,
+  "max_dsp": 8
+}
