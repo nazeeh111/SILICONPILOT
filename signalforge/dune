@@ -1,0 +1,11 @@
+(library
+ (name signalforge)
+ (public_name signalforge)
+ (modules signalforge)
+ (libraries hardcaml yojson))
+
+(executable
+ (name main)
+ (public_name signalforge)
+ (modules main)
+ (libraries signalforge hardcaml yojson unix))

@@ -1,0 +1,15 @@
+opam-version: "2.0"
+synopsis: "Bounded signed stream kernels for Hardcaml"
+maintainer: "https://github.com/nazeeh111/SILICONPILOT/issues"
+authors: ["SiliconPilot contributors"]
+license: "Apache-2.0"
+homepage: "https://github.com/nazeeh111/SILICONPILOT"
+bug-reports: "https://github.com/nazeeh111/SILICONPILOT/issues"
+dev-repo: "git+https://github.com/nazeeh111/SILICONPILOT.git"
+depends: [
+  "ocaml" {>= "5.2"}
+  "dune" {>= "3.10"}
+  "hardcaml" {= "v0.17.0"}
+  "yojson" {>= "2.0"}
+]
+build: [["dune" "build" "-p" name "-j" jobs]]
