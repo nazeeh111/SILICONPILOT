@@ -15,6 +15,10 @@ def load(file):
         src = file.parent/name/"design.v"
         if src.is_file() and sha256(src.read_bytes()).hexdigest()==row.get("rtl_sha256"):
             row["verilog"] = src.read_text()
+    exports = {r["rtl_sha256"]:r["verilog"] for r in data["rows"] if "verilog" in r}
+    for row in data["rows"]:
+        if row.get("rtl_sha256") in exports:
+            row["verilog"] = exports[row["rtl_sha256"]]
     return data
 
 

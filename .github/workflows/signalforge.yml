@@ -48,6 +48,12 @@ jobs:
         working-directory: signalforge
         run: |
           python3 test.py
+          python3 verify_record.py
+          node --test test_view.mjs
+          python3 replay.py work/replay
+          for design in evidence/*/*-default/design.v; do
+            cmp "$design" "work/${design#evidence/}"
+          done
           python3 bounded.py work/formal
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()

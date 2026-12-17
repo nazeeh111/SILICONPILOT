@@ -17,6 +17,13 @@ The source checkout identifies itself as **0.1.1.dev0** and contains the updated
 pipeline schedule. The published [v0.1.0 release](https://github.com/nazeeh111/SILICONPILOT/releases/tag/v0.1.0)
 retains its original compiler and recorded artifacts; it is not rebuilt from this source.
 
+## SignalForge streaming compiler
+
+[SignalForge](signalforge/README.md) adds a standalone OCaml and Hardcaml
+flow for signed FIR filters, decimation and template correlation. Inspect
+[held-out ECP5 results](signalforge/RESULTS.md), regenerate Verilog and
+replay the independent stream oracle offline.
+
 ## Generate your first Verilog without installing
 
 On macOS or Linux, the compiler can run directly from source with Python
