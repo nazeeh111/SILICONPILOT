@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SignalForge · Route inspection</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:24px;max-width:1200px;background:#f6f7f3;color:#182d2c;font:15px/1.5 system-ui;font-variant-numeric:tabular-nums}
+header,form,.line{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
+header{padding-bottom:16px;border-bottom:2px solid}h1,h2,p{margin:0}h1{font-size:24px}h2{font-size:18px}
+select,input,button{font:inherit;color:inherit;background:white;border:1px solid #abbab7;padding:8px;border-radius:4px}
+input{width:88px;margin-left:8px}main{display:grid;grid-template-columns:1.5fr 1fr;gap:24px}
+section,aside{min-width:0}aside{background:white;border-top:4px solid #007363;padding:20px}
+form{margin:20px 0}p,label,th{font-size:14px;color:#48605e}table{border-collapse:collapse;width:100%;white-space:nowrap}
+th,td{text-align:right;border-bottom:1px solid #d4dedb;padding:8px 4px}
+th:first-child,td:first-child{text-align:left}th{font-weight:500}
+button{border:0;padding:4px;background:none;text-decoration:underline;cursor:pointer}
+tr:has([aria-pressed=true]){background:#d1efe5}tr:hover{background:#e5f2ed}
+.scroll{overflow:auto}i{display:block;height:4px;background:#00846e;margin:4px 0 0 auto}
+dl{display:grid;grid-template-columns:auto auto;gap:8px}dd{text-align:right;margin:0;font-family:monospace}dt{color:#48605e}
+pre{overflow:auto;max-height:360px;background:#122e30;color:#e3faf5;padding:16px;font-size:13px}
+summary{cursor:pointer;padding:8px 0;border-top:1px solid #d4dedb}
+#status{margin:8px 0;color:#945013}footer{margin:20px 0}
+@media(max-width:860px){main{display:block}aside{margin-top:20px}body{padding:12px}td,th{font-size:13px}}
+</style>
+<header><h1>SignalForge</h1><select id="case" aria-label="Stream program"></select><p>ECP5-25K · Device estimates</p></header>
+<form onsubmit="return false">
+<label>Logic cell ceiling<input id="budget" type="number" min="0"></label>
+<label>Error ceiling (Q8)<input id="error" type="number" min="0"></label>
+<p id="count" aria-live="polite"></p></form>
+<main><section><div class="line"><h2>Implementation trials</h2><p id="cost"></p></div>
+<div class="scroll"><table>
+<thead><tr><th>Candidate</th><th>COMB</th><th>MHz</th><th>Clocks</th><th>Fits</th></tr></thead>
+<tbody></tbody></table></div></section>
+<aside aria-live="polite"><h2 id="name"></h2><p id="status"></p>
+<p id="schedule"></p><dl></dl>
+<details open><summary>Program and limits</summary><pre id="program"></pre></details>
+<details><summary>Exported Verilog</summary><pre id="rtl"></pre></details>
+<details><summary>Measurement record</summary><pre id="record"></pre></details></aside></main>
+<footer><p>Filters only tighten the original limits. Clocks exclude queueing. Rates assume an always-ready sink at the target clock. No board measurements.</p></footer>
+<script>
+const runs=/*RUNS*/[];
+const el=id=>document.getElementById(id);
+const set=(id,value)=>el(id).textContent=value;
+const field=(parent,tag,value)=>{let node=document.createElement(tag);node.textContent=value;parent.append(node);return node};
+const fmt=x=>Number.isFinite(x)?Number(x.toFixed(2)):"—";
+let run, selected;
+function faults(r){
+  const failed=[...r.failed];
+  if(r.comb>el("budget").valueAsNumber)failed.push("logic filter");
+  if(r.bound_q8>el("error").valueAsNumber)failed.push("error filter");
+  return failed;
+}
+function inspect(r){
+  selected=r;
+  for(const b of document.querySelectorAll("tbody button"))b.setAttribute("aria-pressed",b.textContent===r.label);
+  set("name",r.label);
+  set("status",faults(r).join(", ")||"Within recorded limits and filters");
+  const [f,l,s,d]=r.config;
+  set("schedule",f+" fractional bits · "+l+" lanes · "+(s?"registered":"direct")+" · FIFO "+d);
+  const list=document.querySelector("dl");list.replaceChildren();
+  for(const [key,val] of Object.entries({
+    "Bound / peak (Q8)":fmt(r.bound_q8)+" / "+fmt(r.peak_error_q8),
+    "Input / output MS/s":fmt(r.input_msps)+" / "+fmt(r.output_msps),
+    "Compute clocks":fmt(r.latency),"Max queue clocks":fmt(r.max_queue_cycles),
+    "FF / DSP / BRAM":[r.ff,r.dsp,r.bram].map(fmt).join(" / "),
+    "Trace cycles":fmt(r.cycles),"Route seed":r.seed,"Trial seconds":fmt(r.seconds)
+  })){field(list,"dt",key);field(list,"dd",val)}
+  const {verilog,...record}=r;
+  set("rtl",verilog||"RTL missing or digest mismatch");
+  set("record",JSON.stringify(record,null,2));
+}
+function render(){
+  const table=document.querySelector("tbody");table.replaceChildren();
+  const max=Math.max(1,...run.rows.map(r=>r.comb||0));
+  let fits=0;
+  for(const r of run.rows){
+    const tr=table.insertRow(), b=field(tr.insertCell(),"button",r.label);
+    b.onclick=()=>inspect(r);
+    const c=tr.insertCell();c.textContent=fmt(r.comb);
+    if(r.comb)field(c,"i","").style.width=(100*r.comb/max)+"%";
+    for(const v of [r.mhz,r.latency])tr.insertCell().textContent=fmt(v);
+    const ok=!faults(r).length;
+    tr.insertCell().textContent=ok?"Yes":"No";fits+=Number(ok);
+  }
+  set("count",fits+" of "+run.rows.length+" fit");
+  if(selected)inspect(selected);
+  else {set("name","No trials");set("status","No legal schedule");set("schedule","");
+    document.querySelector("dl").replaceChildren();set("record","");set("rtl","")}
+}
+function change(){
+  run=runs[el("case").selectedIndex];
+  selected=run.rows.find(r=>r.label===run.finalists.joint)||run.rows[0];
+  set("program",JSON.stringify(run.program,null,2));
+  set("cost",fmt(run.total_seconds)+" s total");
+  for(const [id,v] of [["budget",run.program.max_comb],["error",run.program.max_error_q8]]){
+    el(id).max=el(id).value=v;el(id).oninput=render;
+  }
+  render();
+}
+runs.forEach(({program:p},i)=>field(el("case"),"option",(i+1)+" · "+p.op+" · "+p.taps.length+" taps · ÷"+p.decimate));
+el("case").onchange=change;
+if(runs.length)change();else set("count","Generate this page with workbench.py");
+</script>
+</html>

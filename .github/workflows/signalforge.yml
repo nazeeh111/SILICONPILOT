@@ -34,15 +34,27 @@ jobs:
           for case in smooth thin match; do
             python3 measure.py examples/$case.json work/$case
             cat work/$case/results.json
+            for policy in sequential joint; do
+              echo "RTL $case $policy"
+              cat work/$case/$policy-default/design.v
+              echo "END RTL"
+            done
+          done
+          python3 workbench.py work/*/results.json > work/inspect.html
+          for record in work/*/*-default.json; do
+            python3 -c 'import json,sys; assert not json.load(open(sys.argv[1]))["failed"]' "$record"
           done
       - name: Boundary and negative tests
         working-directory: signalforge
-        run: python3 test.py
+        run: |
+          python3 test.py
+          python3 bounded.py work/formal
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
           name: signalforge-evidence
           path: |
+            signalforge/work/inspect.html
             signalforge/work/*/results.json
             signalforge/work/*/*-default/
             signalforge/work/*/*-hand/
